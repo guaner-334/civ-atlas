@@ -27,10 +27,10 @@ import { recordBook } from '../gen/civ/story/records';
 import { MarksPage } from './WorldOverviewMarks';
 import { CountriesPage } from './WorldOverviewCountries';
 import { CulturesPage } from './WorldOverviewCultures';
-import { InterventionsPage } from './WorldOverviewInterventions';
+import { InterventionsPage, overviewInterventionCount } from './WorldOverviewInterventions';
 import { OutlinePage, OutlinePhone, useOutlinePickReturn } from './OutlinePage';
 import { closeEdit, getOutlineUi } from './outlineStore';
-import { interventionRows } from './outlineInfo';
+import { usePending } from './pendingStore';
 import { SettingsPage } from './WorldOverviewGenesis';
 import { getCivTime, subscribeCivTime } from './civView';
 import { useEdits, useEra } from './editsStore';
@@ -87,6 +87,7 @@ function useYear(civ: Civ | null): number {
 export function WorldOverview(p: WorldOverviewProps) {
   const { open, tab } = useOverview();
   const edits = useEdits();
+  const pending = usePending();
   const narrow = useNarrow();
   // 大纲在地图上点完、取消:回到「大纲」页接着编
   useOutlinePickReturn();
@@ -123,8 +124,8 @@ export function WorldOverview(p: WorldOverviewProps) {
   }, [open]);
 
   const stop = (e: { stopPropagation(): void }) => e.stopPropagation();
-  // 干预和地形大事一起数(同一页列在一起;照大纲硬改的一条情节算一处)
-  const nIv = interventionRows(edits.interventions) + (edits.upheavals?.length ?? 0);
+  // 干预和地形大事一起数(同一页列在一起;照大纲硬改的一条情节算一处;逐年推演含当前支线命令和下一步生效)
+  const nIv = overviewInterventionCount(edits, pending);
   const nPlots = edits.outline?.plots.length ?? 0;
   if (open && narrow && tab === 'outline')
     return (
@@ -244,6 +245,7 @@ function OverviewPage(p: WorldOverviewProps & { tab: OverviewTab }) {
 function OverviewSummary({ civ, seed }: { civ: Civ | null; seed: number | null }) {
   useSavesVersion();
   const edits = useEdits();
+  const pending = usePending();
   const era = useEra();
   const year = useYear(civ);
   const held = useOverviewHold();
@@ -251,7 +253,7 @@ function OverviewSummary({ civ, seed }: { civ: Civ | null; seed: number | null }
   const cur = currentWorld();
   const title = cur?.title;
   const [naming, setNaming] = useState(false);
-  const n = interventionRows(edits.interventions) + (edits.upheavals?.length ?? 0);
+  const n = overviewInterventionCount(edits, pending);
   const stats = useMemo(() => {
     if (!civ || !civ.viable) return null;
     let alive = 0;

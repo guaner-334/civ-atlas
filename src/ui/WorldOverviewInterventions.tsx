@@ -9,22 +9,47 @@
  * "撤销" = 删掉这一条(App 在后台重推历史,推完提示"已撤销")。
  * 干预、地形大事都没有时:一句提示,说明从哪里下干预。
  */
+import { Fragment } from 'react';
 import type { Civ } from '../gen/civ/types';
 import type { World } from '../gen/world';
 import { interventionOutcome } from '../gen/civ/story/chronicle';
 import { fullChronicle } from '../gen/civ/story/religionText';
 import { polityAlive, polityName, populationAt } from '../gen/readers/openQuery';
-import { cleanIntervention, keyCells, regionOfKey, resolvePersonKey, resolveKey, type Intervention, type Upheaval } from '../gen/edits';
-import { regionName } from './outlineInfo';
+import {
+  YEAR_TICKS,
+  cleanIntervention,
+  cleanPlay,
+  commandAt,
+  commandYear,
+  keyCells,
+  playAt,
+  playFromOf,
+  playInterventions,
+  regionOfKey,
+  resolveKey,
+  resolvePersonKey,
+  ticksAt,
+  type Intervention,
+  type PlayState,
+  type Upheaval,
+  type WorldEdits,
+} from '../gen/edits';
+import { branchList, interventionFate } from '../gen/stepwise';
+import { interventionRows, regionName } from './outlineInfo';
 import { interventionText, nameAt, polityIdOf } from './Interventions';
 import { onceOnly } from './newIvInfo';
 import { keepResult } from './keepInfo';
-import { removeIntervention, removeUpheaval, useEdits } from './editsStore';
+import { removeIntervention, removeUpheaval, useEdits, useMonthNames, useMonths } from './editsStore';
 import { pickChronicleEntry, setCivTime, setSelection, type MapSelection } from './civView';
 import { closeOverview, setOverviewTab } from './overviewStore';
 import { setOutlineFilter } from './outlineStore';
 import { upheavalName } from './upheavalStore';
-import { eraText, yearShortAt } from '../gen/era';
+import { branchLabel, branchRef, ownCommands } from './StepBranches';
+import { removePending, usePending, type Pending } from './pendingStore';
+import { nextAt, openStepDialog, useStepwise } from './stepwiseStore';
+import { momentAt, momentFull, momentTail } from './stepTime';
+import { useNarrow } from './device';
+import { eraText, yearFull, yearShortAt } from '../gen/era';
 import './outline.css';
 
 /**
@@ -167,8 +192,323 @@ export function upheavalText(civ: Civ | null, world: World | null, ups: readonly
   return { text: `${name}：${where || '荒野'}${what ? `，${what}` : ''}`, k };
 }
 
+/** 「我的干预」页签数字和概览顶栏计数(逐年推演时含当前支线命令和下一步生效,不算别的支线) */
+export function overviewInterventionCount(edits: Pick<WorldEdits, 'interventions' | 'upheavals' | 'play'>, pending: readonly Pending[] = []): number {
+  const base = interventionRows(edits.interventions) + (edits.upheavals?.length ?? 0);
+  const play = cleanPlay(edits.play);
+  if (!play) return base;
+  return base + play.commands.length + pending.filter((x) => x.kind === 'iv').length;
+}
+
+function outlineHardRows(edits: WorldEdits, list: readonly unknown[]) {
+  const plotIds = edits.outline?.plots.map((p) => p.id) ?? [];
+  const hard = new Map<number, number[]>();
+  list.forEach((raw, i) => {
+    const v = cleanIntervention(raw);
+    if (v?.plot === undefined) return;
+    hard.set(v.plot, [...(hard.get(v.plot) ?? []), i]);
+  });
+  const rows = [...hard.entries()].sort((a, b) => (plotIds.indexOf(a[0]) + 1 || 1e9) - (plotIds.indexOf(b[0]) + 1 || 1e9));
+  return { plotIds, rows };
+}
+
+function hardFixText(civ: Civ, list: readonly unknown[], ix: number[], ci: number[], same: boolean): string {
+  const vs = ix.map((i) => cleanIntervention(list[i])!);
+  const cedes = vs.flatMap((v) => (v.kind === 'cede' ? [v] : []));
+  if (vs.length > 1 && cedes.length === vs.length && cedes.every((v) => v.a === cedes[0].a)) {
+    const names = cedes.slice(0, 3).map((v) => regionName(civ, v.region));
+    const to = resolveKey(civ, cedes[0].a);
+    const B = to?.kind === 'polity' ? nameAt(civ.polities[to.id], cedes[0].from) : '那国';
+    return `${names.join('、')}${vs.length > 3 ? ' 等' : ''} ${vs.length} 州划归${B}`;
+  }
+  return vs.map((v, k) => interventionText(civ, v, same ? ci[ix[k]] : -1)).join('；');
+}
+
+function StepwiseInterventions({ civ, world, busy, edits, play }: { civ: Civ | null; world: World | null; busy: boolean; edits: WorldEdits; play: PlayState }) {
+  const era = edits.era;
+  const months = useMonths();
+  const monthNames = useMonthNames();
+  const narrow = useNarrow();
+  const step = useStepwise();
+  const queued = usePending().filter((x): x is Pending & { kind: 'iv' } => x.kind === 'iv');
+  const list = edits.interventions;
+  const ups = edits.upheavals ?? [];
+  const cmds = play.commands;
+  const branches = branchList(edits);
+  const multi = branches.length > 1;
+  const curBranch = branches.find((b) => b.current);
+
+  const hasPre = list.length > 0 || ups.length > 0;
+  const hasCmds = cmds.length > 0;
+  const hasPending = queued.length > 0;
+  if (!hasPre && !hasCmds && !hasPending)
+    return (
+      <div className="ov-empty ov-iv-empty" data-empty="interventions">
+        {multi ? '这一支' : ''}还没有干预。点地图上的国家，选「干预历史」，点「接着演绎」后在下一步生效。
+      </div>
+    );
+  if (!civ) return <div className="ov-empty">正在生成世界</div>;
+
+  const allList = playInterventions(list, play);
+  const ciAll = civIndexes(civ, allList);
+  const ciPre = ciAll.slice(0, list.length);
+  const ciCmd = ciAll.slice(list.length);
+  const same = ciAll.filter((c) => c >= 0).length === (civ.interventions?.length ?? 0) && ciAll.every((c, i) => c >= 0 || !cleanIntervention(allList[i]));
+  const stale = busy || !same || !!step.switching;
+  const rewindOff = !!step.busy || !!step.switching;
+  const playNow = playAt(play) / YEAR_TICKS;
+  const stepNextAt = step.on ? nextAt(step) : playNow;
+  const playFrom = playFromOf(edits);
+  const yearLabel = (at: number, v: Intervention): string => {
+    const tail = momentTail(at, months, monthNames, false);
+    return `${yearShortAt(at, era)}${tail}${onceOnly(v) ? '' : '起'}`;
+  };
+  const hasMo =
+    (hasPending && !!momentTail(stepNextAt, months, monthNames, false)) ||
+    cmds.some((v) => !!momentTail(commandYear(v), months, monthNames, false)) ||
+    list.some((raw) => {
+      const v = cleanIntervention(raw);
+      return !!v && !!momentTail(commandYear(v), months, monthNames, false);
+    });
+
+  const { plotIds, rows: hardRows } = outlineHardRows(edits, list);
+  const forkTicks = curBranch?.forkAt !== undefined ? ticksAt(curBranch.forkAt, curBranch.forkTick ?? 0) : -1;
+  const own = curBranch ? ownCommands(curBranch) : [];
+  const firstOwn = multi && curBranch?.forkAt !== undefined && own.length > 0 ? cmds.findIndex((v) => commandAt(v) >= forkTicks) : -1;
+  const forkIdx = firstOwn > 0 ? firstOwn : -1;
+
+  return (
+    <div className={`ov-ivs step${hasMo ? ' mo' : ''}`}>
+      {hasPre && (
+        <div className="ov-iv-grp" data-testid="iv-pre">
+          <div className="ov-iv-head">
+            <b>开始前</b>
+            <small>{playFrom > 0 ? `从${yearFull(playFrom, era)}` : ''}开始逐年推演前已有的干预，各支共用；还没演到的到那一年再触发</small>
+          </div>
+          {hardRows.map(([id, ix]) => {
+            const v = cleanIntervention(list[ix[0]])!;
+            const no = plotIds.indexOf(id) + 1;
+            const from = Math.min(...ix.map((i) => cleanIntervention(list[i])!.from));
+            const later = stale ? from >= playNow : ix.every((i) => ciPre[i] >= 0 && interventionFate(civ, ciPre[i]).state === 'later');
+            const target = !later && same ? targetOf(civ, v, ciPre[ix[0]]) : null;
+            const body = (
+              <>
+                {eraText(hardFixText(civ, list, ix, ciPre, same), era)}
+                <span className="ol-st forced ov-iv-tag">硬改</span>
+                {later && <span className="ol-st todo ov-iv-tag">还没演到</span>}
+              </>
+            );
+            return (
+              <div key={`p${id}`} className={`ov-iv hard${later ? ' off' : ''}`} data-plot={id}>
+                <span className="ov-iv-year">{yearShortAt(from, era)}</span>
+                {later ? (
+                  <span className="ov-iv-text">{body}</span>
+                ) : (
+                  <button
+                    className="ov-iv-text"
+                    onClick={() => {
+                      closeOverview();
+                      setCivTime({ year: Math.min(civ.endYear, from), playing: false, scrubbing: false, story: false });
+                      if (target) setSelection(target);
+                    }}
+                    title="时间轴跳到这一年,在地图上选中它"
+                  >
+                    {body}
+                  </button>
+                )}
+                {no > 0 && (
+                  <button
+                    className="ov-link"
+                    data-act="iv-plot"
+                    onClick={() => {
+                      setOutlineFilter('all');
+                      setOverviewTab('outline');
+                    }}
+                  >
+                    大纲第 {no} 条 ›
+                  </button>
+                )}
+              </div>
+            );
+          })}
+          {list.map((raw, i) => {
+            const v = cleanIntervention(raw);
+            if (v?.plot !== undefined) return null;
+            if (!v)
+              return (
+                <div key={`pre${i}`} className="ov-iv off">
+                  <span className="ov-iv-year">—</span>
+                  <span className="ov-iv-text">认不出的干预(推演时不管它)</span>
+                </div>
+              );
+            const idx = same ? ciPre[i] : -1;
+            const fate = !stale && idx >= 0 ? interventionFate(civ, idx) : null;
+            const later = fate ? fate.state === 'later' : commandAt(v) >= playAt(play);
+            const why = fate?.state === 'void' ? fate.why : null;
+            const target = !later && same ? targetOf(civ, v, idx) : null;
+            const at = commandYear(v);
+            return (
+              <div key={`pre${i}`} className={`ov-iv${later || why ? ' off' : ''}`}>
+                <span className="ov-iv-year">{yearLabel(at, v)}</span>
+                {later ? (
+                  <span className="ov-iv-text">
+                    {eraText(interventionText(civ, v, idx), era)}
+                    <span className="ol-st todo ov-iv-tag">还没演到</span>
+                  </span>
+                ) : (
+                  <button
+                    className="ov-iv-text"
+                    onClick={() => {
+                      closeOverview();
+                      setCivTime({ year: Math.min(civ.endYear, at), playing: false, scrubbing: false, story: false });
+                      if (target) setSelection(target);
+                    }}
+                    title="时间轴跳到这一年,在地图上选中它"
+                  >
+                    {eraText(interventionText(civ, v, idx), era)}
+                    {!why && !stale && keepResult(civ, v, idx, era)}
+                    {why && <em>未生效:{eraText(why, era)}</em>}
+                  </button>
+                )}
+              </div>
+            );
+          })}
+          {ups.map((u, i) => {
+            const later = u.year > civ.endYear;
+            const { text, k } = upheavalText(stale || later ? null : civ, world, ups, i);
+            return (
+              <div key={`u${i}`} className={`ov-iv up${later ? ' off' : ''}`}>
+                <span className="ov-iv-year">{yearShortAt(u.year, era)}</span>
+                {later ? (
+                  <span className="ov-iv-text">
+                    {text}
+                    <span className="ol-st todo ov-iv-tag">还没演到</span>
+                  </span>
+                ) : (
+                  <button
+                    className="ov-iv-text"
+                    onClick={() => {
+                      closeOverview();
+                      const e = k >= 0 ? fullChronicle(civ).find((x) => x.kind === 'upheaval' && civ.annals[x.id]?.a === k) : undefined;
+                      if (e) pickChronicleEntry(e);
+                      else setCivTime({ year: Math.min(civ.endYear, u.year), playing: false, scrubbing: false, story: false });
+                    }}
+                    title="时间轴跳到这一年,在地图上标出那一带"
+                  >
+                    {text}
+                  </button>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {hasCmds && (
+        <div className="ov-iv-grp" data-testid="iv-step">
+          <div className={`ov-iv-head${hasPre ? ' next' : ''}`}>
+            <b>{multi && curBranch ? `逐年推演（${branchLabel(curBranch)}）` : '逐年推演'}</b>
+            <small>{narrow ? '这一支生效中的命令；过去的不能单独撤销，要改可从那一年重演' : '这一支生效中的命令；过去的不能单独撤销，要改可从那一年重演（原支留着）'}</small>
+          </div>
+          {cmds.map((v, i) => {
+            const idx = same ? ciCmd[i] : -1;
+            const fate = !stale && idx >= 0 ? interventionFate(civ, idx) : null;
+            const later = fate?.state === 'later';
+            const why = fate?.state === 'void' ? fate.why : null;
+            const target = !later && same ? targetOf(civ, v, idx) : null;
+            const at = commandYear(v);
+            return (
+              <Fragment key={`cmd${i}`}>
+                {i === forkIdx && curBranch && curBranch.forkAt !== undefined && (
+                  <div className="ov-iv-fork" data-testid="iv-fork">
+                    <i className="ov-iv-dot" aria-hidden="true" />
+                    <span>
+                      {momentAt(curBranch.forkAt + (curBranch.forkTick ?? 0) / YEAR_TICKS, months, era, monthNames, false)}分出{branchRef(curBranch)}，以下 {own.length} 条为
+                      {narrow ? '本支' : '这一支'}新增
+                    </span>
+                  </div>
+                )}
+                <div className={`ov-iv${later || why ? ' off' : ''}`}>
+                  <span className="ov-iv-year">{yearLabel(at, v)}</span>
+                  {later ? (
+                    <span className="ov-iv-text">
+                      {eraText(interventionText(civ, v, idx), era)}
+                      <span className="ol-st todo ov-iv-tag">还没演到</span>
+                    </span>
+                  ) : (
+                    <button
+                      className="ov-iv-text"
+                      onClick={() => {
+                        closeOverview();
+                        setCivTime({ year: Math.min(civ.endYear, at), playing: false, scrubbing: false, story: false });
+                        if (target) setSelection(target);
+                      }}
+                      title="时间轴跳到这一年,在地图上选中它"
+                    >
+                      {eraText(interventionText(civ, v, idx), era)}
+                      {!why && !stale && keepResult(civ, v, idx, era)}
+                      {why && <em>未生效:{eraText(why, era)}</em>}
+                    </button>
+                  )}
+                  {/* 逐年推演过去的命令不能单删,只能从那一年重演 */}
+                  <button
+                    className="ov-link ov-undo"
+                    data-act="iv-rewind"
+                    disabled={rewindOff}
+                    onClick={() => {
+                      closeOverview();
+                      openStepDialog({ kind: 'rewind', year: at });
+                    }}
+                    title="从这一年重新演绎（原支留着，另开一支）"
+                  >
+                    {narrow ? '从这年重演' : '从这一年重演'}
+                  </button>
+                </div>
+              </Fragment>
+            );
+          })}
+        </div>
+      )}
+
+      {hasPending && (
+        <div className="ov-iv-grp" data-testid="iv-pending">
+          <div className={`ov-iv-head${hasPre || hasCmds ? ' next' : ''}`}>
+            <b>下一步生效</b>
+            <small>点「接着演绎」后在{momentFull(stepNextAt, months, era, monthNames, false)}生效；还没算进历史，可以直接移出</small>
+          </div>
+          {queued.map((x) => {
+            const target = targetOf(civ, x.v, -1);
+            return (
+              <div key={`q${x.id}`} className="ov-iv">
+                <span className="ov-iv-year">{yearLabel(stepNextAt, x.v)}</span>
+                <button
+                  className="ov-iv-text"
+                  onClick={() => {
+                    closeOverview();
+                    setCivTime({ year: step.on ? step.now : playNow, playing: false, scrubbing: false, story: false });
+                    if (target) setSelection(target);
+                  }}
+                  title="回到当前年份,在地图上选中它"
+                >
+                  {eraText(x.text || interventionText(civ, x.v, -1), era)}
+                  <span className="ol-st run ov-iv-tag">下一步生效</span>
+                </button>
+                <button className="ov-link ov-undo" data-act="iv-unqueue" onClick={() => removePending(x.id)} title="从下一步生效的单子里移出">
+                  移出
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function InterventionsPage({ civ, world, busy }: { civ: Civ | null; world: World | null; busy: boolean }) {
   const edits = useEdits();
+  const play = cleanPlay(edits.play);
+  if (play) return <StepwiseInterventions civ={civ} world={world} busy={busy} edits={edits} play={play} />;
   const era = edits.era;
   const list = edits.interventions;
   const ups = edits.upheavals ?? [];
@@ -208,25 +548,8 @@ export function InterventionsPage({ civ, world, busy }: { civ: Civ | null; world
   const ci = civIndexes(civ, list);
   const same = ci.filter((c) => c >= 0).length === (civ.interventions?.length ?? 0) && ci.every((c, i) => c >= 0 || !cleanIntervention(list[i]));
   // 照大纲硬改出来的:按情节分成一行一行(情节在大纲里的先后)
-  const plotIds = edits.outline?.plots.map((p) => p.id) ?? [];
-  const hard = new Map<number, number[]>();
-  list.forEach((raw, i) => {
-    const v = cleanIntervention(raw);
-    if (v?.plot === undefined) return;
-    hard.set(v.plot, [...(hard.get(v.plot) ?? []), i]);
-  });
-  const hardRows = [...hard.entries()].sort((a, b) => (plotIds.indexOf(a[0]) + 1 || 1e9) - (plotIds.indexOf(b[0]) + 1 || 1e9));
-  const hardText = (ix: number[]): string => {
-    const vs = ix.map((i) => cleanIntervention(list[i])!);
-    const cedes = vs.flatMap((v) => (v.kind === 'cede' ? [v] : []));
-    if (vs.length > 1 && cedes.length === vs.length && cedes.every((v) => v.a === cedes[0].a)) {
-      const names = cedes.slice(0, 3).map((v) => regionName(civ, v.region));
-      const to = resolveKey(civ, cedes[0].a);
-      const B = to?.kind === 'polity' ? nameAt(civ.polities[to.id], cedes[0].from) : '那国';
-      return `${names.join('、')}${vs.length > 3 ? ' 等' : ''} ${vs.length} 州划归${B}`;
-    }
-    return vs.map((v, k) => interventionText(civ, v, same ? ci[ix[k]] : -1)).join('；');
-  };
+  const { plotIds, rows: hardRows } = outlineHardRows(edits, list);
+  const hardText = (ix: number[]): string => hardFixText(civ, list, ix, ci, same);
   const groups = hardRows.length > 0;
   return (
     <div className="ov-ivs">

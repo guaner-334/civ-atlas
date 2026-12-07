@@ -213,8 +213,12 @@
   color: var(--link);
   font-size: inherit;
 }
-.ov-link:hover {
+.ov-link:hover:not(:disabled) {
   color: var(--accent);
+}
+.ov-link:disabled {
+  opacity: 0.4;
+  cursor: default;
 }
 .ov-foot {
   padding-top: 10px;
@@ -1456,6 +1460,42 @@ button.ov-iv-text:hover {
 .ov-undo {
   flex: none;
   font-size: 14px;
+  white-space: nowrap;
+}
+.ov-ivs.step .ov-iv-year {
+  font-variant-numeric: tabular-nums;
+}
+.ov-ivs.step.mo .ov-iv-year {
+  width: auto;
+  min-width: 70px;
+}
+.ov-ivs.step .ov-iv-text {
+  line-height: 1.45;
+}
+.ov-ivs.step .ov-iv-head {
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  padding: 16px 0 6px;
+}
+.ov-ivs.step .ov-iv-head.next {
+  margin-top: 8px;
+}
+.ov-iv-fork {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 0 7px;
+  border-bottom: 1px solid var(--line);
+  font-size: 12.5px;
+  color: var(--ink-2);
+}
+.ov-iv-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  border: 2px solid var(--accent);
+  background: var(--surface);
 }
 
 /* ---- 世界设定页:左边创建时定下的(只能看),右边"以它为底稿新建"、回放世界形成 ---- */
@@ -2065,6 +2105,31 @@ button.ov-kv-row:hover {
   }
   .ov-iv-year {
     width: 60px;
+  }
+  .ov-ivs.step .ov-iv-head {
+    flex-direction: column;
+    gap: 2px;
+    padding: 14px 0 8px;
+  }
+  .ov-ivs.step .ov-iv-head small {
+    font-size: 12px;
+    line-height: 1.45;
+  }
+  .ov-ivs.step .ov-iv-year {
+    width: 66px;
+    font-size: 13.5px;
+  }
+  .ov-ivs.step.mo .ov-iv-year {
+    width: auto;
+    min-width: 66px;
+  }
+  .ov-ivs.step .ov-undo {
+    font-size: 13.5px;
+  }
+  .ov-iv-fork {
+    gap: 7px;
+    font-size: 12px;
+    line-height: 1.4;
   }
   .ov-settings {
     grid-template-columns: minmax(0, 1fr);
